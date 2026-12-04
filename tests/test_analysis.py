@@ -430,3 +430,22 @@ def test_truth_file_shape_is_validated(tmp_path):
     good = tmp_path / "ok.yaml"
     good.write_text("tests:\n  - tag: GT01\n    place: za\n", encoding="utf-8")
     assert load_truth(good)[0].place == "ZA"
+
+
+def test_sent_xlsx_cells_stay_text_and_context_falls_back_to_html(tmp_path):
+    import openpyxl
+    from openpyxl import Workbook
+
+    from emailforensics.report import _context, _method_label, _sheet
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    _sheet(wb, "S", ["Subject", "Date"], [["=HYPERLINK(\"x\")\x07", datetime(2024, 1, 2).date()]], [20, 12], date_cols=(2,))
+    wb.save(tmp_path / "t.xlsx")
+    cell = openpyxl.load_workbook(tmp_path / "t.xlsx")["S"]["A2"]
+    assert cell.data_type == "s" and cell.value == "=HYPERLINK(\"x\")"
+    html = "<p>Please sign today.</p><p>Thanks</p><p>From: A<br>Sent: Monday<br>To: B<br>Subject: x</p><p>old text</p>"
+    ctx = _context({"authored": None, "body_text": None, "body_html": html})
+    assert ctx.startswith("Please sign today.") and "old text" not in ctx
+    assert _method_label("nearby_statement_present").endswith("in another item within hours of this one")
+    assert _method_label("date_header_copy") == "time zone in the Date header of another copy of this email"

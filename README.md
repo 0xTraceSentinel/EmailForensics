@@ -27,6 +27,7 @@ emailforensics register cases/case01 docs/examples/decisions.yaml
 emailforensics analyze cases/case01 --config docs/examples/poem.yaml
 emailforensics timeline cases/case01 D1
 emailforensics report cases/case01 --out report/ --config docs/examples/poem.yaml
+emailforensics sent cases/case01 --out report/   # sent-email report only, no re-hash
 emailforensics groundtruth cases/groundtruth docs/examples/truth.yaml   # score a tagged test mailbox
 ```
 
@@ -184,7 +185,10 @@ emailforensics register case01/ decisions.yaml       # key decisions from minute
 emailforensics analyze case01/                       # run all analyzers
 emailforensics timeline case01/ D1                   # one decision's timeline
 emailforensics report case01/ --out report/
+emailforensics sent case01/ --out report/            # sent emails only
 ```
+
+`report` also writes `sent_emails.xlsx`, `sent_emails.html` and `csv/sent_emails.csv`: one row per email the custodian sent (copies of the same message counted once), with From, To, date of email, time sent, place of the person sending, subject and email context. Date and time are in the sender's local time where the time zone offset is known, otherwise UTC. The place comes from the analysis signals with its method and strength. The context is the text the sender wrote, without the quoted thread where it could be separated. The Excel workbook has three sheets: **Sent emails** with exactly those seven columns (real dates, wrapped full text, filters, frozen header), **Source details** in the same row order with the UTC time, offset and its source, place signal and strength, Cc, folder, source file, item path and SHA-256, and **Notes** explaining each column. The CSV carries the same traceability columns.
 
 Example `decisions.yaml`:
 

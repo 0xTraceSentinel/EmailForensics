@@ -212,6 +212,23 @@ def report(
     typer.echo(f"report written to {path}")
 
 
+@app.command(help="Write the sent-email report only (From, To, date, time sent, sender's place, subject, context) as Excel, HTML and CSV.")
+def sent(
+    case_dir: Annotated[Path, typer.Argument(help="Case folder.")],
+    out: Annotated[Path, typer.Option("--out", "-o", help="Output folder.")] = Path("report"),
+) -> None:
+    from emailforensics.report import build_sent_report
+
+    try:
+        path, stale = build_sent_report(_load_case(case_dir), out)
+    except RuntimeError as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(1)
+    if stale:
+        typer.echo("warning: registers changed since the last analysis; sender names and places may be out of date", err=True)
+    typer.echo(f"sent-email report written to {out / 'sent_emails.xlsx'}, {path} and {out / 'csv' / 'sent_emails.csv'}")
+
+
 @app.command(help="Score test emails tagged [TAG] in their subject against a ground-truth file (see docs/ground-truth.md).")
 def groundtruth(
     case_dir: Annotated[Path, typer.Argument(help="Case folder with the test mailbox ingested and analysed.")],

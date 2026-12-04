@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import html
 import json
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -12,6 +13,7 @@ import psycopg
 
 from emailforensics import __version__
 from emailforensics.analysis.config import Settings
+from emailforensics.analysis.text import message_text, split_quoted, strip_boilerplate
 from emailforensics.case import Case
 from emailforensics.hashing import sha256_file
 from emailforensics.store import db
@@ -189,6 +191,24 @@ class ReportData:
             "SELECT r.reason, r.decision_id, r.msg_id, r.sha256, r.detail, m.subject, m.item_path FROM review_item r"
             " LEFT JOIN message m ON m.id = r.msg_id ORDER BY r.reason, r.decision_id NULLS LAST, r.id")]
 
+    def sent_emails(self) -> list[dict]:
+        cols = ("msg_id", "at", "offset", "offset_method", "subject", "from_addr", "sender_address", "sender_person", "to_addrs",
+                "cc_addrs", "place", "place_method", "place_strength", "authored", "body_text", "body_html", "folder", "item_state",
+                "item_path", "sha256", "source_file", "copies")
+        return [dict(zip(cols, r)) for r in self.conn.execute(
+            "SELECT * FROM (SELECT DISTINCT ON (coalesce(m.rfc_message_id, m.id::text))"
+            " m.id, coalesce(a.sent_utc, m.client_submit_time, m.date_utc) AS at, a.offset_minutes, a.offset_method, m.subject,"
+            " m.from_addr, a.sender_address, a.sender_person, m.to_addrs, m.cc_addrs, a.place, a.place_method, a.place_strength,"
+            " left(nullif(btrim(a.authored_text), ''), 20000),"
+            " CASE WHEN nullif(btrim(a.authored_text), '') IS NULL THEN left(m.body_text, 100000) END,"
+            " CASE WHEN nullif(btrim(a.authored_text), '') IS NULL AND nullif(btrim(m.body_text), '') IS NULL"
+            " THEN left(m.body_html, 400000) END, m.folder_path, m.item_state, m.item_path,"
+            " m.sha256, s.file_name, count(*) OVER (PARTITION BY coalesce(m.rfc_message_id, m.id::text))"
+            " FROM message m JOIN message_analysis a ON a.msg_id = m.id JOIN source_file s ON s.id = m.source_file_id"
+            " WHERE a.custodian_sent AND m.parent_id IS NULL"
+            " ORDER BY coalesce(m.rfc_message_id, m.id::text), a.place IS NULL, a.offset_minutes IS NULL, m.id) x"
+            " ORDER BY at NULLS LAST, id")]
+
     def coverage(self) -> dict:
         c = {}
         c["messages"], c["first"], c["last"] = self.conn.execute(
@@ -225,6 +245,246 @@ class ReportData:
             "SELECT extract(year FROM sent_utc)::int, coalesce(place, 'none'), count(*) FROM message_analysis"
             " WHERE custodian_sent AND sent_utc IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 3 DESC").fetchall()
         return c
+
+
+SENT_HEADERS = ["From", "To", "Date of email", "Time sent", "Place of person sending the email", "Email subject", "Email context"]
+
+
+def _who(entry: dict, by_address: dict, people: dict) -> str:
+    address = (entry.get("address") or "").strip()
+    person = by_address.get(address.lower())
+    name = (people.get(person) or {}).get("name") if person else None
+    return name or (entry.get("name") or "").strip().strip("'\"").strip() or address
+
+
+def _place_label(code: str | None, places: dict) -> str:
+    if code is None:
+        return "unknown"
+    if code == "OTHER":
+        return "other (offset matches no configured place)"
+    label = (places.get(code) or {}).get("label")
+    return f"{label} ({code})" if label else code
+
+
+PLACE_METHODS = {
+    "date_header": "time zone in this email's Date header",
+    "date_header_copy": "time zone in the Date header of another copy of this email",
+    "quoted_header": "time zone in a later reply quoting this email",
+    "client_ip_range": "sending IP address in a configured range",
+    "statement_present": "the sender's own words (e.g. 'landed in', 'here in')",
+    "calendar_location": "calendar meeting location",
+    "calendar_timezone": "calendar time zone",
+    "out_of_office": "out-of-office message",
+    "ride_receipt": "ride receipt",
+    "boarding_pass": "boarding pass or check-in confirmation",
+    "itinerary": "travel itinerary or booking",
+    "send_time_pattern": "weekly send-time pattern",
+    "tz_document_revision": "time zone in a document revision",
+}
+
+
+def _method_label(method: str | None) -> str:
+    if not method:
+        return ""
+    near = method.startswith("nearby_")
+    base = method[len("nearby_"):] if near else method
+    if base.startswith("tz_"):
+        base = base[3:]
+    label = PLACE_METHODS.get(base)
+    if label is None:
+        label = ("the sender's own words" if base.startswith("statement_") else base.replace("_", " "))
+    return f"{label}, in another item within hours of this one" if near else label
+
+
+def _readable(t: str) -> str:
+    lines = [ln.rstrip() for ln in t.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _context(e: dict) -> str:
+    if e["authored"]:
+        return _readable(e["authored"])
+    full = message_text(e["body_text"], e["body_html"])
+    authored = strip_boilerplate(split_quoted(full).authored)
+    return _readable(authored if authored.strip() else full)
+
+
+def sent_rows(data: ReportData) -> list[dict]:
+    by_address = {a.lower(): p for p, addrs in data.addresses.items() for a in addrs}
+    out = []
+    for e in data.sent_emails():
+        sender = data.people.get(e["sender_person"], {}).get("name") if e["sender_person"] else None
+        if not sender:
+            sender = next((_who(a, by_address, data.people) for a in e["from_addr"] if a.get("name") or a.get("address")), None)
+        sender = sender or e["sender_address"] or ""
+        at, off = e["at"], e["offset"]
+        if at is None:
+            local, date_s, time_s = None, "", ""
+        elif off is None:
+            local = at.astimezone(timezone.utc)
+            date_s, time_s = local.strftime("%Y-%m-%d"), local.strftime("%H:%M") + " UTC (sender's offset unknown)"
+        else:
+            local = at.astimezone(timezone(timedelta(minutes=off)))
+            date_s, time_s = local.strftime("%Y-%m-%d"), local.strftime("%H:%M") + f" ({fmt_off(off)})"
+        context = _context(e)
+        out.append({
+            **e,
+            "from": sender,
+            "to": "; ".join(x for x in (_who(a, by_address, data.people) for a in e["to_addrs"]) if x),
+            "cc": "; ".join(x for x in (_who(a, by_address, data.people) for a in e["cc_addrs"]) if x),
+            "local": local,
+            "date": date_s,
+            "time": time_s,
+            "place_label": _place_label(e["place"], data.places),
+            "place_signal": _method_label(e["place_method"]),
+            "offset_source": _method_label(e["offset_method"]),
+            "context_text": context,
+            "context": " ".join(context.split()),
+        })
+    return out
+
+
+SENT_JS = """
+document.getElementById('q').addEventListener('input',e=>{const q=e.target.value.toLowerCase();let n=0;
+document.querySelectorAll('tbody tr').forEach(r=>{const s=!q||r.textContent.toLowerCase().includes(q);r.hidden=!s;n+=s});
+document.getElementById('n').textContent=n});
+"""
+
+
+XLSX_CELL_MAX = 32767
+
+
+def _xl(v):
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    if not isinstance(v, str):
+        return v
+    v = ILLEGAL_CHARACTERS_RE.sub("", v)
+    return v if len(v) <= XLSX_CELL_MAX else v[:XLSX_CELL_MAX - 40] + "\n[truncated; full text in the source item]"
+
+
+def _sheet(wb, title: str, headers: list[str], rows: list[list], widths: list[int], date_cols: tuple[int, ...] = ()):
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    ws = wb.create_sheet(title)
+    ws.append(headers)
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F4E78")
+        c.alignment = Alignment(vertical="center", wrap_text=True)
+    top = Alignment(vertical="top", wrap_text=True)
+    for r in rows:
+        ws.append([_xl(v) for v in r])
+        for i, c in enumerate(ws[ws.max_row], 1):
+            if isinstance(c.value, str):
+                c.data_type = "s"
+            if i in date_cols and c.value is not None:
+                c.number_format = "yyyy-mm-dd"
+            c.alignment = top
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(ws.max_row, 1)}"
+    return ws
+
+
+SENT_NOTES = [
+    ("From", "The sender's name from the people register; otherwise the display name on the email; otherwise the email address."),
+    ("To", "Each To recipient, by register name, display name or address, separated by semicolons. Cc recipients are on the Source details sheet."),
+    ("Date of email", "The date in the sender's local time when the time zone offset is known; otherwise the UTC date."),
+    ("Time sent", "Local time with the UTC offset in brackets, e.g. 10:00 (+0200). Where no offset could be recovered it is UTC and says so."),
+    ("Place of person sending the email", "The place the analysis links to this email, the signal it came from and its strength (weak, moderate, strong). "
+     "A place is an indicator, not proof: an offset is shared by many countries and reflects a device or account setting."),
+    ("Email subject", "The subject line as sent."),
+    ("Email context", "The text the sender wrote, with the quoted earlier thread and signatures removed where they could be separated."),
+    ("Copies", "The same email found more than once (e.g. Sent Items and a copy to self) is listed once, using the copy with the best time zone signal."),
+    ("Traceability", "Rows on the Source details sheet are in the same order and carry the UTC time, source file, item path and SHA-256 of each email."),
+]
+
+
+def write_sent_xlsx(data: ReportData, case: Case, rows: list[dict], path: Path) -> Path:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    main = []
+    for r in rows:
+        place = r["place_label"]
+        if r["place"]:
+            place += f"\nSignal: {r['place_signal']} ({r['place_strength']})"
+        main.append([r["from"], r["to"], r["local"].date() if r["local"] else None, r["time"], place, r["subject"] or "", r["context_text"]])
+    _sheet(wb, "Sent emails", SENT_HEADERS, main, [26, 34, 13, 16, 30, 40, 90], date_cols=(3,))
+    _sheet(wb, "Source details",
+           ["Date of email", "Time sent", "Email subject", "Sent (UTC)", "UTC offset", "Offset source", "Place code", "Place signal",
+            "Signal strength", "Sender address", "Cc", "Folder", "Item state", "Copies", "Source file", "Item path", "SHA-256", "Case database ID"],
+           [[r["local"].date() if r["local"] else None, r["time"], r["subject"] or "", fmt_dt(r["at"]), fmt_off(r["offset"]),
+             r["offset_source"], r["place"] or "", r["place_signal"], r["place_strength"] or "", r["sender_address"] or "", r["cc"],
+             "/".join(r["folder"] or []), r["item_state"] or "", r["copies"], r["source_file"], r["item_path"], r["sha256"], r["msg_id"]]
+            for r in rows],
+           [13, 16, 40, 17, 10, 34, 10, 34, 12, 30, 34, 30, 11, 8, 22, 28, 66, 11], date_cols=(1,))
+    notes = _sheet(wb, "Notes", ["Column", "What it contains"],
+                   [[k, v] for k, v in SENT_NOTES]
+                   + [["Case", case.name], ["Generated (UTC)", fmt_dt(datetime.now(timezone.utc))],
+                      ["Tool", f"emailforensics {__version__}, analysis run {data.run['id']}"], ["Emails", len(rows)]],
+                   [34, 120])
+    notes.auto_filter.ref = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
+    return path
+
+
+def write_sent_report(data: ReportData, case: Case, out: Path) -> Path:
+    rows = sent_rows(data)
+    write_sent_xlsx(data, case, rows, out / "sent_emails.xlsx")
+    _write_csv(out / "csv" / "sent_emails.csv",
+               ["from", "to", "date", "time_sent", "place", "subject", "context", "utc", "offset", "offset_method", "place_code",
+                "place_method", "place_strength", "from_address", "cc", "folder", "item_state", "copies", "source_file", "item_path",
+                "sha256", "msg_id"],
+               [[r["from"], r["to"], r["date"], r["time"], r["place_label"], r["subject"], r["context"], fmt_dt(r["at"]), fmt_off(r["offset"]),
+                 r["offset_method"], r["place"], r["place_method"], r["place_strength"], r["sender_address"], r["cc"],
+                 "/".join(r["folder"] or []), r["item_state"], r["copies"], r["source_file"], r["item_path"], r["sha256"], r["msg_id"]]
+                for r in rows])
+    trows = []
+    for r in rows:
+        place = _place(r["place"]) if r["place"] in (None, "OTHER") else f'<span class="{esc(r["place"])}">{esc(r["place_label"])}</span>'
+        if r["place"]:
+            place += f'<br><span class="note {esc(r["place_strength"])}">{esc(r["place_signal"])}, {esc(r["place_strength"])}</span>'
+        ctx = r["context"]
+        trows.append([
+            esc(r["from"]) + (f'<br><span class="note mono">{esc(r["sender_address"])}</span>' if r["sender_address"] and r["sender_address"] != r["from"] else ""),
+            esc(r["to"]) + (f'<br><span class="note">cc: {esc(r["cc"])}</span>' if r["cc"] else ""),
+            esc(r["date"]),
+            esc(r["time"]) + (f'<br><span class="note">{esc(r["offset_method"])}</span>' if r["offset_method"] else ""),
+            place,
+            esc(r["subject"]),
+            (f"<details><summary>{esc(ctx[:300])}…</summary>{esc(ctx)}</details>" if len(ctx) > 300 else esc(ctx))
+            + f'<br><span class="note mono">{esc(r["source_file"])}:{esc(r["item_path"])} · {esc(r["sha256"][:16])}…</span>',
+        ])
+    parts = [
+        f"<h1>Sent emails: {esc(case.name)}</h1>",
+        f'<p class="lede">Generated {fmt_dt(datetime.now(timezone.utc))} UTC · emailforensics {esc(__version__)} · analysis run {data.run["id"]}'
+        f' · {len(rows):,} sent emails (copies of the same message counted once)</p>',
+        '<div class="banner">Date and time are the sender\'s local time where the time zone offset is known, otherwise UTC. '
+        'The place is a signal of the stated strength, not proof of where the sender was: an offset is shared by many '
+        'countries and reflects a device or account setting. Email context is the text the sender wrote, without the quoted '
+        'thread where it could be separated. The full table, with hashes and item paths, is in <code>csv/sent_emails.csv</code>.</div>',
+        f'<p><input id="q" type="search" placeholder="Filter rows" style="width:100%;max-width:420px;padding:6px 8px">'
+        f' <span class="note"><span id="n">{len(rows)}</span> shown</span></p>',
+        _table(SENT_HEADERS, trows),
+    ]
+    page = (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f"<title>Sent emails</title><style>{CSS}</style></head><body><main>{''.join(parts)}</main><script>{SENT_JS}</script></body></html>")
+    path = out / "sent_emails.html"
+    path.write_text(page, encoding="utf-8")
+    return path
+
+
+def build_sent_report(case: Case, out: Path) -> tuple[Path, bool]:
+    out.mkdir(parents=True, exist_ok=True)
+    with db.connect(case.dsn) as conn:
+        data = ReportData(conn, case)
+        return write_sent_report(data, case, out), data.stale
 
 
 def verify_sources(sources: list[dict]) -> list[dict]:
@@ -398,7 +658,8 @@ def build_report(case: Case, settings: Settings, out: Path, verify: bool = True)
                '<a href="#writers">Date writers</a>', '<a href="#strength">Strength grades</a>',
                '<a href="#people">People</a>', '<a href="#location">Custodian location</a>']
         nav += [f'<a href="#d-{esc(d["id"])}">{esc(d["id"])}</a>' for d in data.decisions]
-        nav += ['<a href="#anomalies">Anomalies</a>', '<a href="#review">Human review</a>', '<a href="#limits">Limitations</a>']
+        nav += ['<a href="#anomalies">Anomalies</a>', '<a href="#review">Human review</a>', '<a href="#limits">Limitations</a>',
+                '<a href="sent_emails.html">Sent emails</a>']
         parts.append("<nav>" + "".join(nav) + "</nav>")
 
         parts.append('<h2 id="integrity">Evidence integrity</h2>')
@@ -620,6 +881,8 @@ def build_report(case: Case, settings: Settings, out: Path, verify: bool = True)
                             [[esc(k), str(v), esc(REVIEW_HELP.get(k, ""))] for k, v in Counter(r["reason"] for r in reviews).most_common()]))
         _write_csv(csv_dir / "review_queue.csv", ["reason", "decision_id", "msg_id", "item_path", "subject", "sha256", "detail", "what_to_do", "reviewer", "outcome"],
                    [[r["reason"], r["decision_id"], r["msg_id"], r["item_path"], r["subject"], r["sha256"], r["detail"], REVIEW_HELP.get(r["reason"], ""), "", ""] for r in reviews])
+
+        write_sent_report(data, case, out)
 
         parts.append('<h2 id="limits">Limitations of this evidence</h2>')
         parts.append("<ul>" + "".join(f"<li>{x}</li>" for x in LIMITATIONS) + "</ul>")

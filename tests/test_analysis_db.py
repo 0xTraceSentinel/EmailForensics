@@ -1,7 +1,9 @@
+import csv
 import os
 import uuid
 from datetime import date, datetime, timezone
 
+import openpyxl
 import pytest
 
 from emailforensics.analysis.config import Decision, Person, load_settings
@@ -155,6 +157,29 @@ def test_analysis_and_report_end_to_end(case, tmp_path):
     assert "Acquire Falcon" in page and "Indicator matrix" in page
     assert (tmp_path / "report" / "csv" / "timeline_D1.csv").exists()
     assert (tmp_path / "report" / "csv" / "review_queue.csv").exists()
+    assert 'href="sent_emails.html"' in page
+    with open(tmp_path / "report" / "csv" / "sent_emails.csv", encoding="utf-8-sig", newline="") as f:
+        sent_rows = list(csv.DictReader(f))
+    assert [r["subject"] for r in sent_rows].count("Falcon funding") == 1
+    reply = next(r for r in sent_rows if r["subject"] == "RE: Project Falcon board pack")
+    assert (reply["from"], reply["to"], reply["date"], reply["time_sent"]) == ("Jane CFO", "Director Two", "2023-06-14", "10:00 (+0200)")
+    assert reply["place"] == "South Africa (ZA)" and reply["context"].startswith("Go ahead and sign it")
+    assert "Should we approve?" not in reply["context"]
+    assert all(r["from"] == "Jane CFO" for r in sent_rows)
+    wb = openpyxl.load_workbook(tmp_path / "report" / "sent_emails.xlsx")
+    assert wb.sheetnames == ["Sent emails", "Source details", "Notes"]
+    ws = wb["Sent emails"]
+    assert [c.value for c in ws[1]] == ["From", "To", "Date of email", "Time sent", "Place of person sending the email",
+                                         "Email subject", "Email context"]
+    assert ws.max_row == len(sent_rows) + 1
+    xl = next(r for r in ws.iter_rows(min_row=2, values_only=True) if r[5] == "RE: Project Falcon board pack")
+    assert xl[:4] == ("Jane CFO", "Director Two", datetime(2023, 6, 14), "10:00 (+0200)")
+    assert xl[4] == "South Africa (ZA)\nSignal: time zone in a later reply quoting this email (weak)"
+    assert xl[6].startswith("Go ahead and sign it") and "Should we approve?" not in xl[6]
+    src = [c.value for c in wb["Source details"][2 + [r[5] for r in ws.iter_rows(min_row=2, values_only=True)].index(xl[5])]]
+    assert src[2] == xl[5] and src[3] == "2023-06-14 08:00" and len(src[16]) == 64
+    sent_page = (tmp_path / "report" / "sent_emails.html").read_text(encoding="utf-8")
+    assert "Place of person sending the email" in sent_page and "RE: Project Falcon board pack" in sent_page
 
     save_decisions(case, [Decision("D1", "Acquire Falcon", date(2023, 6, 14), None, "MU", None, ["Project Falcon"], None, None)])
     index, stale = build_report(case, load_settings(None), tmp_path / "report", verify=False)
